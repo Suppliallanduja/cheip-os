@@ -1,0 +1,147 @@
+# Mainline Linux bring-up image for the Mediacom SmartPad iYO 10 (1DY,
+# Allwinner A133). Builds a boot.img + vendor_boot.img pair with the mainline
+# kernel, the 1DY device tree and a small busybox initramfs (shell on UART0
+# and on a USB serial gadget). It does NOT touch any tablet: download the
+# images from the run's artifacts.
+name: Mediacom 1DY bring-up
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "1dy/**"
+      - ".github/workflows/mediacom-1dy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-aarch64-linux-gnu bc bison flex \
+            libssl-dev libelf-dev cpio gzip xz-utils lz4 python3
+
+      - name: Kernel source (mainline, pinned)
+        run: |
+          # Same commit used when writing the DTS (mainline, Dec 2026).
+          git init linux
+          cd linux
+          git remote add origin https://github.com/torvalds/linux.git
+          git fetch --depth 1 origin 01501348095533e86c662735e2b45e32950f77a6
+          git checkout FETCH_HEAD
+
+      - name: Add 1DY device tree
+        run: |
+          cp 1dy/dts/sun50i-a133-mediacom-1dy.dts linux/arch/arm64/boot/dts/allwinner/
+          echo 'dtb-$(CONFIG_ARCH_SUNXI) += sun50i-a133-mediacom-1dy.dtb' >> linux/arch/arm64/boot/dts/allwinner/Makefile
+
+      - name: Kernel config
+        working-directory: linux
+        run: |
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          ./scripts/config --file .config \
+            -e ARCH_SUNXI \
+            -e SUN50I_A100_CCU -e SUN50I_A100_R_CCU \
+            -e PINCTRL_SUN50I_A100 -e PINCTRL_SUN50I_A100_R \
+            -e SERIAL_8250 -e SERIAL_8250_CONSOLE -e SERIAL_8250_DW \
+            -e I2C -e I2C_MV64XXX \
+            -e MMC -e MMC_BLOCK -e MMC_SUNXI \
+            -e MFD_AXP20X -e MFD_AXP20X_I2C \
+            -e REGULATOR -e REGULATOR_AXP20X -e REGULATOR_FIXED_VOLTAGE \
+            -e USB_SUPPORT -e USB -e USB_MUSB_HDRC -e USB_MUSB_SUNXI \
+            -e PHY_SUN4I_USB -e EXTCON \
+            -e USB_GADGET -e USB_CONFIGFS -e USB_CONFIGFS_ACM \
+            -e USB_F_ACM -e USB_U_SERIAL -e USB_LIBCOMPOSITE \
+            -e BLK_DEV_INITRD -e RD_GZIP \
+            -e PRINTK_TIME -e CMDLINE_EXTEND \
+            --set-str CMDLINE "console=ttyS0,115200 console=ttyGS0,115200 earlycon loglevel=7"
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          grep -E '^CONFIG_(ARCH_SUNXI|PINCTRL_SUN50I_A100|SUN50I_A100_CCU|SERIAL_8250_DW|MMC_SUNXI|MFD_AXP20X_I2C|REGULATOR_AXP20X|USB_MUSB_SUNXI|PHY_SUN4I_USB|USB_CONFIGFS_ACM|USB_F_ACM|USB_U_SERIAL|CMDLINE_EXTEND)=' .config
+
+      - name: Build kernel and DTB
+        working-directory: linux
+        run: |
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" \
+            Image dtbs
+          ls -l arch/arm64/boot/Image arch/arm64/boot/dts/allwinner/sun50i-a133-mediacom-1dy.dtb
+
+      - name: Build busybox initramfs
+        run: |
+          set -e
+          curl -fsSL https://busybox.net/downloads/busybox-1.36.1.tar.bz2 | tar -xj
+          cd busybox-1.36.1
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)"
+          cd ..
+          mkdir -p rootfs/bin rootfs/dev rootfs/proc rootfs/sys rootfs/etc rootfs/tmp rootfs/root
+          cp busybox-1.36.1/busybox rootfs/bin/busybox
+          ln -s busybox rootfs/bin/sh
+          cp 1dy/initramfs/init rootfs/init
+          chmod 0755 rootfs/init rootfs/bin/busybox
+          (cd rootfs && find . -print0 | cpio --null -o -H newc --owner=0:0 2>/dev/null | gzip -9 -n) > initramfs.cpio.gz
+          ls -l initramfs.cpio.gz
+
+      - name: Pack boot.img and vendor_boot.img
+        run: |
+          set -e
+          mkdir -p out
+          CMDLINE="console=ttyS0,115200 console=ttyGS0,115200 earlycon loglevel=7"
+          # Boot image v3, like stock (page size 4096): mainline Image + initramfs
+          python3 kernel/mkbootimg.py \
+            --kernel linux/arch/arm64/boot/Image \
+            --ramdisk initramfs.cpio.gz \
+            --cmdline "$CMDLINE" \
+            --header_version 3 \
+            -o out/boot.img
+          # vendor_boot v3, same load addresses/page size as stock 1DY:
+          # base 0x40000000 -> kernel 0x40080000, ramdisk 0x43100000,
+          # tags 0x40000100, dtb 0x43000000
+          cp linux/arch/arm64/boot/dts/allwinner/sun50i-a133-mediacom-1dy.dtb out/
+          python3 kernel/mkbootimg.py \
+            --header_version 3 \
+            --pagesize 2048 \
+            --base 0x40000000 \
+            --kernel_offset 0x80000 \
+            --ramdisk_offset 0x3100000 \
+            --tags_offset 0x100 \
+            --dtb_offset 0x3000000 \
+            --vendor_cmdline "$CMDLINE" \
+            --vendor_ramdisk initramfs.cpio.gz \
+            --dtb out/sun50i-a133-mediacom-1dy.dtb \
+            --vendor_boot out/vendor_boot.img
+          ls -l out
+
+      - name: Check images
+        run: |
+          python3 - <<'PY'
+          import struct
+          b = open('out/boot.img', 'rb').read(64)
+          magic, ks, rs, osv, hsize, r0, r1, r2, r3, hv = struct.unpack_from('<8s4I4II', b, 0)
+          print('boot.img:', magic, 'v', hv, 'header', hsize, 'kernel', ks, 'ramdisk', rs)
+          assert magic == b'ANDROID!' and hv == 3
+          v = open('out/vendor_boot.img', 'rb').read(64)
+          magic, hv, pg, ka, ra, vrs = struct.unpack_from('<8s5I', v, 0)
+          print('vendor_boot.img:', magic, 'v', hv, 'page', pg, 'kernel_addr', hex(ka),
+                'ramdisk_addr', hex(ra), 'vendor_ramdisk', vrs)
+          assert magic == b'VNDRBOOT' and hv == 3 and pg == 2048
+          PY
+
+      - name: Upload images
+        uses: actions/upload-artifact@v4
+        with:
+          name: mediacom-1dy-mainline
+          path: |
+            out/boot.img
+            out/vendor_boot.img
+            out/sun50i-a133-mediacom-1dy.dtb
+          if-no-files-found: error
