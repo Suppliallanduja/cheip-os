@@ -71,8 +71,10 @@ jobs:
         working-directory: linux
         run: |
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" \
-            Image dtbs
-          ls -l arch/arm64/boot/Image arch/arm64/boot/dts/allwinner/sun50i-a133-mediacom-1dy.dtb
+            Image.gz dtbs
+          ls -l arch/arm64/boot/Image.gz arch/arm64/boot/dts/allwinner/sun50i-a133-mediacom-1dy.dtb
+          # fastboot on the 1DY accepts at most 32 MiB per download
+          test "$(stat -c %s arch/arm64/boot/Image.gz)" -le 33554432
 
       - name: Build busybox initramfs
         run: |
@@ -98,9 +100,10 @@ jobs:
           set -e
           mkdir -p out
           CMDLINE="console=ttyS0,115200 console=ttyGS0,115200 earlycon loglevel=7"
-          # Boot image v3, like stock (page size 4096): mainline Image + initramfs
+          # Boot image v3, like stock (page size 4096): mainline Image.gz + initramfs
+          # (gzipped so the image stays under the bootloader's 32 MiB download limit)
           python3 kernel/mkbootimg.py \
-            --kernel linux/arch/arm64/boot/Image \
+            --kernel linux/arch/arm64/boot/Image.gz \
             --ramdisk initramfs.cpio.gz \
             --cmdline "$CMDLINE" \
             --header_version 3 \
@@ -121,10 +124,10 @@ jobs:
             --vendor_ramdisk initramfs.cpio.gz \
             --dtb out/sun50i-a133-mediacom-1dy.dtb \
             --vendor_boot out/vendor_boot.img
-          # Pad to the stock partition sizes (boot 64 MiB, vendor_boot 32 MiB)
-          # so the old AVB footer at the end of the partition is overwritten.
-          truncate -s 67108864 out/boot.img
-          truncate -s 33554432 out/vendor_boot.img
+          # Do NOT pad to the partition size: the Allwinner fastboot only
+          # accepts downloads up to 32 MiB (max-download-size 0x02000000).
+          test "$(stat -c %s out/boot.img)" -le 33554432
+          test "$(stat -c %s out/vendor_boot.img)" -le 33554432
           ls -l out
 
       - name: Check images
@@ -136,8 +139,8 @@ jobs:
           print('boot.img:', magic, 'v', hv, 'header', hsize, 'kernel', ks, 'ramdisk', rs)
           assert magic == b'ANDROID!' and hv == 3
           import os
-          assert os.path.getsize('out/boot.img') == 67108864
-          assert os.path.getsize('out/vendor_boot.img') == 33554432
+          assert os.path.getsize('out/boot.img') <= 33554432
+          assert os.path.getsize('out/vendor_boot.img') <= 33554432
           v = open('out/vendor_boot.img', 'rb').read(64)
           magic, hv, pg, ka, ra, vrs = struct.unpack_from('<8s5I', v, 0)
           print('vendor_boot.img:', magic, 'v', hv, 'page', pg, 'kernel_addr', hex(ka),
