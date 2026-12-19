@@ -81,6 +81,8 @@ jobs:
           cd busybox-1.36.1
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
+          # busybox 1.36.1 "tc" does not build against Linux 6.8+ headers (CBQ removed)
+          sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)"
           cd ..
           mkdir -p rootfs/bin rootfs/dev rootfs/proc rootfs/sys rootfs/etc rootfs/tmp rootfs/root
@@ -119,6 +121,10 @@ jobs:
             --vendor_ramdisk initramfs.cpio.gz \
             --dtb out/sun50i-a133-mediacom-1dy.dtb \
             --vendor_boot out/vendor_boot.img
+          # Pad to the stock partition sizes (boot 64 MiB, vendor_boot 32 MiB)
+          # so the old AVB footer at the end of the partition is overwritten.
+          truncate -s 67108864 out/boot.img
+          truncate -s 33554432 out/vendor_boot.img
           ls -l out
 
       - name: Check images
@@ -129,6 +135,9 @@ jobs:
           magic, ks, rs, osv, hsize, r0, r1, r2, r3, hv = struct.unpack_from('<8s4I4II', b, 0)
           print('boot.img:', magic, 'v', hv, 'header', hsize, 'kernel', ks, 'ramdisk', rs)
           assert magic == b'ANDROID!' and hv == 3
+          import os
+          assert os.path.getsize('out/boot.img') == 67108864
+          assert os.path.getsize('out/vendor_boot.img') == 33554432
           v = open('out/vendor_boot.img', 'rb').read(64)
           magic, hv, pg, ka, ra, vrs = struct.unpack_from('<8s5I', v, 0)
           print('vendor_boot.img:', magic, 'v', hv, 'page', pg, 'kernel_addr', hex(ka),
